@@ -1,0 +1,21 @@
+# asg-elevator-bot: Telegram bot + HTTP API for your ASG elevator code.
+# Copy .env.example to .env, fill it in, then: docker compose up -d
+name: asg-elevator-bot
+
+services:
+  asg-elevator-bot:
+    # Pin a release (e.g. :0.1.0) to upgrade only when you change the tag.
+    image: ghcr.io/7rulnik/asg-elevator-bot:latest
+    container_name: asg-elevator-bot
+    env_file: .env
+    volumes:
+      # ASG session and Telegram users. Must be writable by uid 1000 (the image's
+      # `node` user), or set `user:` to the folder's owner.
+      - ./data:/data
+    ports:
+      # The API needs the bearer token. For clients on this host only, use
+      # "127.0.0.1:8787:8080". Do not expose it to the internet.
+      - "8787:8080"
+    read_only: true
+    init: true
+    restart: unless-stopped
