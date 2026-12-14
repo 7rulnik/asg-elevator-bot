@@ -1,9 +1,13 @@
 // Telegram bot over the plain Bot API (long polling, no library).
 // Users ask for the code. They join through one-time invite links from the
 // admin (one Telegram user, set in env), who can also log in to ASG from the
-// chat. New codes are pushed to notify chats: a private channel, a group or users.
+// chat. New codes go to notify chats (a private channel, a group or a user): the
+// bot edits its pinned code message while it is the last one there, else posts
+// and pins a new one and deletes the old one.
 
 import { type AccessCode, AsgError } from './asg-client.ts';
+import type { CodeMessages } from './code-messages.ts';
+import { Mutex } from './json-file.ts';
 import type { Logger } from './log.ts';
 import { type CodeService, ServiceError } from './service.ts';
 import type { UserStore } from './user-store.ts';
@@ -20,6 +24,8 @@ export interface TelegramOptions {
   adminUserId: number | null;
   users: UserStore;
   notifyChatIds: readonly string[];
+  /** Which message to edit in each notify chat. */
+  codeMessages: CodeMessages;
   timeZone: string;
   apiBase?: string;
   now?: () => number;
@@ -29,7 +35,9 @@ interface TelegramMessage {
   message_id: number;
   date: number;
   text?: string;
-  chat: { id: number; type: string };
+  chat: { id: number; type: string; username?: string };
+  /** Set on the "… pinned a message" notice. */
+  pinned_message?: unknown;
   from?: TelegramSender;
 }
 
@@ -43,6 +51,7 @@ interface TelegramSender {
 interface TelegramUpdate {
   update_id: number;
   message?: TelegramMessage;
+  channel_post?: TelegramMessage;
 }
 
 export class TelegramApiError extends Error {
@@ -80,12 +89,14 @@ export class TelegramBot {
   #offset = 0;
   #running: Promise<void> | null = null;
   #username: string | null = null;
+  /** Two quick code changes must not both post a new message to a chat. */
+  #publishing = new Mutex();
 
   constructor(options: TelegramOptions) {
     this.#options = options;
     this.#apiBase = options.apiBase ?? 'https://api.telegram.org';
     this.#now = options.now ?? Date.now;
-    options.service.onCodeChange((code) => this.#broadcast(formatCode(code, options.timeZone, 'New elevator code')));
+    options.service.onCodeChange((code) => this.#publish(code));
     options.service.onLoginRequired((reason) => this.#notifyAdmin(loginRequiredText(reason)));
   }
 
@@ -116,7 +127,8 @@ export class TelegramBot {
         const updates = await this.call<TelegramUpdate[]>('getUpdates', {
           offset: this.#offset,
           timeout: POLL_TIMEOUT_SECONDS,
-          allowed_updates: ['message'],
+          // Channel posts only tell the bot that its code message is no longer the last one.
+          allowed_updates: ['message', 'channel_post'],
         });
         failures = 0;
         for (const update of updates) {
@@ -135,6 +147,9 @@ export class TelegramBot {
   }
 
   async handleUpdate(update: TelegramUpdate): Promise<void> {
+    const post = update.message ?? update.channel_post;
+    // A pin notice under the code message does not make it any less the last one.
+    if (post && !post.pinned_message) this.#seen(post.chat, post.message_id);
     const message = update.message;
     if (!message?.text || !message.from) return;
     const match = /^\/([a-z_]+)(?:@\S+)?(?:\s+(.*))?$/is.exec(message.text.trim());
@@ -281,11 +296,60 @@ export class TelegramBot {
     await reply(`Logged in to ASG.\n\n${formatCode(code, this.#options.timeZone, 'Elevator code')}`);
   }
 
-  async #broadcast(text: string): Promise<void> {
-    for (const chatId of this.#options.notifyChatIds) {
-      await this.send(chatId, text).catch((error: unknown) =>
-        this.#options.logger.warn('telegram notify failed', { chatId, error: describe(error) }));
+  async #publish(code: AccessCode): Promise<void> {
+    // The message may be read long after it was written, so no "N h left" in it.
+    const text = formatCode(code, this.#options.timeZone, 'Elevator code', { remaining: false });
+    await this.#publishing.run(async () => {
+      for (const chatId of this.#options.notifyChatIds) {
+        await this.#publishTo(chatId, text).catch((error: unknown) =>
+          this.#options.logger.warn('telegram notify failed', { chatId, error: describe(error) }));
+      }
+    });
+  }
+
+  /**
+   * Edits the chat's code message while it is the last one there. Otherwise sends a new one,
+   * pins it and deletes the old one, so the chat holds only the current code.
+   */
+  async #publishTo(chatId: string, text: string): Promise<void> {
+    const { codeMessages, logger } = this.#options;
+    const current = codeMessages.get(chatId);
+    if (current?.last) {
+      try {
+        await this.call('editMessageText', { chat_id: chatId, message_id: current.messageId, ...messageBody(text) });
+        return;
+      } catch (error) {
+        if (!(error instanceof TelegramApiError) || error.errorCode !== 400) throw error;
+        if (/message is not modified/i.test(error.message)) return;
+        // Most likely someone deleted it ("message to edit not found").
+        logger.info('telegram code message cannot be edited, sending a new one', { chatId, error: describe(error) });
+      }
     }
+    const sent = await this.send(chatId, text);
+    await codeMessages.set(chatId, sent.message_id);
+    // Pinning needs an admin right in groups and channels; without it the code is still posted and edited.
+    await this.call('pinChatMessage', { chat_id: chatId, message_id: sent.message_id, disable_notification: true })
+      .catch((error: unknown) => logger.warn('telegram pin failed', { chatId, error: describe(error) }));
+    if (current) await this.#retire(chatId, current.messageId);
+  }
+
+  /** Bots can delete a message only within 48 h of sending it; an older code message is just unpinned. */
+  async #retire(chatId: string, messageId: number): Promise<void> {
+    try {
+      await this.call('deleteMessage', { chat_id: chatId, message_id: messageId });
+    } catch {
+      // Also fails if someone deleted or unpinned it already, which is fine.
+      await this.call('unpinChatMessage', { chat_id: chatId, message_id: messageId }).catch(() => {});
+    }
+  }
+
+  /** Every message in a notify chat counts, the bot's own included: the code message is edited only while it is last. */
+  #seen(chat: TelegramMessage['chat'], messageId: number): void {
+    const username = chat.username ? `@${chat.username}`.toLowerCase() : null;
+    const chatId = this.#options.notifyChatIds.find((id) => id === String(chat.id) || id.toLowerCase() === username);
+    if (chatId === undefined) return;
+    this.#options.codeMessages.observe(chatId, messageId).catch((error: unknown) =>
+      this.#options.logger.warn('telegram code message state not saved', { error: describe(error) }));
   }
 
   async #notifyAdmin(text: string): Promise<void> {
@@ -295,13 +359,10 @@ export class TelegramBot {
       logger.warn('telegram admin notify failed', { error: describe(error) }));
   }
 
-  send(chatId: number | string, text: string): Promise<unknown> {
-    return this.call('sendMessage', {
-      chat_id: chatId,
-      text,
-      parse_mode: 'HTML',
-      link_preview_options: { is_disabled: true },
-    });
+  async send(chatId: number | string, text: string): Promise<TelegramMessage> {
+    const message = await this.call<TelegramMessage>('sendMessage', { chat_id: chatId, ...messageBody(text) });
+    this.#seen(message.chat, message.message_id);
+    return message;
   }
 
   async call<T = unknown>(method: string, params: Record<string, unknown>): Promise<T> {
@@ -321,10 +382,20 @@ export class TelegramBot {
   }
 }
 
-export function formatCode(code: AccessCode, timeZone: string, title: string): string {
+function messageBody(text: string): Record<string, unknown> {
+  return { text, parse_mode: 'HTML', link_preview_options: { is_disabled: true } };
+}
+
+export function formatCode(
+  code: AccessCode,
+  timeZone: string,
+  title: string,
+  options: { remaining?: boolean } = {},
+): string {
   const until = formatTime(code.expiresAtUnix * 1000, timeZone);
+  const left = options.remaining === false ? '' : ` (${formatDuration(code.remainingSeconds)} left)`;
   const stale = code.stale ? '\nASG marked this code as stale.' : '';
-  return `${title}: <code>${code.code}</code>\nValid until ${until} (${formatDuration(code.remainingSeconds)} left)${stale}`;
+  return `${title}: <code>${code.code}</code>\nValid until ${until}${left}${stale}`;
 }
 
 function formatStatus(service: CodeService, timeZone: string): string {

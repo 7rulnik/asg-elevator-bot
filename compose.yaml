@@ -9,7 +9,7 @@ services:
     container_name: asg-elevator-bot
     env_file: .env
     volumes:
-      # ASG session and Telegram users. Must be writable by uid 1000 (the image's
+      # ASG session and Telegram state. Must be writable by uid 1000 (the image's
       # `node` user), or set `user:` to the folder's owner.
       - ./data:/data
     ports:

@@ -1,6 +1,7 @@
 // Service entry point: background code sync + HTTP API + optional Telegram bot.
 
 import { AsgClient } from './asg-client.ts';
+import { CodeMessages } from './code-messages.ts';
 import { ConfigError, loadConfig } from './config.ts';
 import { createApiServer } from './http-api.ts';
 import { consoleLogger as log } from './log.ts';
@@ -30,6 +31,7 @@ const bot = config.telegram
     token: config.telegram.token,
     adminUserId: config.telegram.adminUserId,
     notifyChatIds: config.telegram.notifyChatIds,
+    codeMessages: await CodeMessages.open(config.telegram.codeMessagesFile),
     users: await UserStore.open(config.telegram.usersFile),
     service,
     logger: log,
