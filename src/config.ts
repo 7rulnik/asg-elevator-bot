@@ -19,6 +19,8 @@ export interface Config {
     /** Users added with invite links; lives next to the session file. */
     usersFile: string;
     notifyChatIds: string[];
+    /** The message to edit in each notify chat; lives next to the session file. */
+    codeMessagesFile: string;
   } | null;
 }
 
@@ -52,6 +54,7 @@ export function loadConfig(env: Env = process.env): Config {
         adminUserId: userId(env, 'TELEGRAM_ADMIN_USER_ID'),
         usersFile: join(dirname(sessionFile), 'telegram-users.json'),
         notifyChatIds: list(env.TELEGRAM_NOTIFY_CHAT_IDS),
+        codeMessagesFile: join(dirname(sessionFile), 'telegram-code-messages.json'),
       }
       : null,
   };

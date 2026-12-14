@@ -3,13 +3,14 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { dirname, join } from 'node:path';
 import { after, describe, test } from 'node:test';
-import { AsgError } from '../src/asg-client.ts';
+import { type AccessCode, AsgError } from '../src/asg-client.ts';
+import { CodeMessages } from '../src/code-messages.ts';
 import { createApiServer } from '../src/http-api.ts';
 import { silentLogger } from '../src/log.ts';
 import { CodeService } from '../src/service.ts';
 import { TelegramBot } from '../src/telegram.ts';
 import { UserStore } from '../src/user-store.ts';
-import { fakeTransport, loggedInClient, NOW_MS, success, tempSessionPath } from './helpers.ts';
+import { fakeTransport, loggedInClient, NOW_MS, NOW_S, success, tempSessionPath } from './helpers.ts';
 
 const TOKEN = 'test-token-0123456789abcdef';
 
@@ -96,18 +97,34 @@ describe('Telegram bot', () => {
   async function fakeTelegram() {
     const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
     const results: Record<string, unknown> = { getUpdates: [], getMe: { id: 42, is_bot: true, username: 'asg_test_bot' } };
+    let nextMessageId = 100;
+    /** Returns [error_code, description] to fail a call. */
+    let fail: (method: string, params: Record<string, unknown>) => [number, string] | undefined = () => undefined;
     const server = createServer(async (request, response) => {
       let raw = '';
       for await (const chunk of request) raw += chunk;
       const method = request.url!.split('/').pop()!;
-      calls.push({ method, params: JSON.parse(raw) });
+      const params = JSON.parse(raw) as Record<string, unknown>;
+      calls.push({ method, params });
       response.setHeader('Content-Type', 'application/json');
-      response.end(JSON.stringify({ ok: true, result: results[method] ?? true }));
+      const error = fail(method, params);
+      if (error) {
+        response.end(JSON.stringify({ ok: false, error_code: error[0], description: error[1] }));
+        return;
+      }
+      const result = method === 'sendMessage'
+        ? { message_id: nextMessageId++, date: NOW_S, chat: { id: params.chat_id, type: 'private' }, text: params.text }
+        : results[method] ?? true;
+      response.end(JSON.stringify({ ok: true, result }));
     });
     const apiBase = await listen(server);
     return {
       apiBase,
       calls,
+      failWith: (rule: typeof fail) => { fail = rule; },
+      /** A message id for a message someone else posts; ids in a chat only grow. */
+      takeId: () => nextMessageId++,
+      of: (method: string) => calls.filter((c) => c.method === method).map((c) => c.params),
       sent: () => calls.filter((c) => c.method === 'sendMessage').map((c) => c.params),
       lastTo: (chatId: number | string) =>
         calls.filter((c) => c.method === 'sendMessage' && c.params.chat_id === chatId).at(-1)?.params.text as string,
@@ -124,6 +141,10 @@ describe('Telegram bot', () => {
     return store;
   }
 
+  async function makeCodeMessages() {
+    return CodeMessages.open(join(dirname(await tempSessionPath()), 'telegram-code-messages.json'));
+  }
+
   const message = (fromId: number, text: string, chatType = 'private', from: Record<string, unknown> = {}) => ({
     update_id: 1,
     message: {
@@ -136,7 +157,7 @@ describe('Telegram bot', () => {
     const { service } = await makeService([success()]);
     const bot = new TelegramBot({
       token: 'TOKEN', service, logger: silentLogger, apiBase: telegram.apiBase, now: () => NOW_MS,
-      adminUserId: 2, users: await makeStore([1]), notifyChatIds: ['-100500'], timeZone: 'Asia/Tbilisi',
+      adminUserId: 2, users: await makeStore([1]), notifyChatIds: ['-100500'], codeMessages: await makeCodeMessages(), timeZone: 'Asia/Tbilisi',
     });
 
     await bot.handleUpdate(message(1, '/code'));
@@ -150,8 +171,8 @@ describe('Telegram bot', () => {
     assert.equal(toUser[1], 'Only the admin can do that.');
     assert.equal(telegram.lastTo(99), 'This bot is private. Ask its owner for an invite link.\nYour Telegram user id: <code>99</code>');
     assert.equal(telegram.lastTo(98), undefined);
-    // The first fetch is a new code, so it was also pushed to the notify chat.
-    assert.match(telegram.lastTo('-100500'), /^New elevator code: <code>123456<\/code>/);
+    // The first fetch is a new code, so it was also posted to the notify chat.
+    assert.equal(telegram.lastTo('-100500'), 'Elevator code: <code>123456</code>\nValid until 16 Jan, 12:00');
   });
 
   test('the admin adds a user with a one-time invite link and can remove them', async () => {
@@ -160,7 +181,7 @@ describe('Telegram bot', () => {
     const users = await makeStore();
     const bot = new TelegramBot({
       token: 'TOKEN', service, logger: silentLogger, apiBase: telegram.apiBase, now: () => NOW_MS,
-      adminUserId: 2, users, notifyChatIds: [], timeZone: 'UTC',
+      adminUserId: 2, users, notifyChatIds: [], codeMessages: await makeCodeMessages(), timeZone: 'UTC',
     });
 
     await bot.handleUpdate(message(2, '/invite'));
@@ -214,7 +235,7 @@ describe('Telegram bot', () => {
     ]);
     const bot = new TelegramBot({
       token: 'TOKEN', service, logger: silentLogger, apiBase: telegram.apiBase, now: () => NOW_MS,
-      adminUserId: 2, users: await makeStore([1]), notifyChatIds: [], timeZone: 'UTC',
+      adminUserId: 2, users: await makeStore([1]), notifyChatIds: [], codeMessages: await makeCodeMessages(), timeZone: 'UTC',
     });
 
     await bot.handleUpdate(message(1, '/login'));
@@ -227,12 +248,105 @@ describe('Telegram bot', () => {
     assert.match(telegram.lastTo(2), /^Logged in to ASG\.\n\nElevator code: <code>123456<\/code>/);
   });
 
+  test('a new code edits the pinned code message while it is the last one, else replaces it with a new one', async () => {
+    const telegram = await fakeTelegram();
+    const listeners: Array<(code: AccessCode) => unknown> = [];
+    const service = { onCodeChange: (l: never) => listeners.push(l), onLoginRequired: () => {} } as unknown as CodeService;
+    const codeMessages = await makeCodeMessages();
+    const bot = new TelegramBot({
+      token: 'TOKEN', service, logger: silentLogger, apiBase: telegram.apiBase, now: () => NOW_MS,
+      adminUserId: 2, users: await makeStore(), notifyChatIds: ['-100500', '1'], codeMessages, timeZone: 'UTC',
+    });
+    const publish = (code: string) => listeners[0]!({
+      code, expiresAt: new Date((NOW_S + 3600) * 1000).toISOString(), expiresAtUnix: NOW_S + 3600,
+      remainingSeconds: 3600, cached: false, source: null, stale: false, qr: null,
+    });
+    const text = (code: string) => `Elevator code: <code>${code}</code>\nValid until 15 Jan, 09:00`;
+    const posted = () => telegram.sent().map((m) => [m.chat_id, m.text]);
+    const edited = () => telegram.of('editMessageText').map((m) => [m.chat_id, m.message_id, m.text]);
+    const pins = (method: string) => telegram.of(method).map((m) => [m.chat_id, m.message_id]);
+    const chatMessage = (chatId: number, extra: Record<string, unknown> = {}) => ({
+      message_id: telegram.takeId(), date: NOW_S, chat: { id: chatId, type: 'private' }, from: { id: chatId }, ...extra,
+    });
+
+    // No code message yet: post one (100 and 101) and pin it without a second notification.
+    await publish('111111');
+    assert.deepEqual(posted(), [['-100500', text('111111')], ['1', text('111111')]]);
+    assert.deepEqual(pins('pinChatMessage'), [['-100500', 100], ['1', 101]]);
+    assert.equal(telegram.of('pinChatMessage')[0]!.disable_notification, true);
+
+    // The pin notice under it (102) does not count: still the last message, so edit it.
+    await bot.handleUpdate({ update_id: 2, message: chatMessage(1, { pinned_message: { message_id: 101 } }) });
+    await publish('222222');
+    assert.deepEqual(edited(), [['-100500', 100, text('222222')], ['1', 101, text('222222')]]);
+    assert.equal(posted().length, 2);
+
+    // The user writes in the chat (103) and someone posts in the channel (104): post new messages
+    // (105 and 106), pin them and delete the old ones.
+    await bot.handleUpdate({ update_id: 3, message: chatMessage(1, { text: 'thanks' }) });
+    await bot.handleUpdate({
+      update_id: 4,
+      channel_post: { message_id: telegram.takeId(), date: NOW_S, text: 'hi', chat: { id: -100500, type: 'channel' } },
+    });
+    await publish('333333');
+    assert.deepEqual(posted().slice(2), [['-100500', text('333333')], ['1', text('333333')]]);
+    assert.equal(edited().length, 2);
+    assert.deepEqual(pins('pinChatMessage').slice(2), [['-100500', 105], ['1', 106]]);
+    assert.deepEqual(pins('deleteMessage'), [['-100500', 100], ['1', 101]]);
+    assert.equal(telegram.of('unpinChatMessage').length, 0);
+    // A restart keeps editing those.
+    const reopened = await CodeMessages.open(codeMessages.path);
+    assert.deepEqual([reopened.get('-100500'), reopened.get('1')], [{ messageId: 105, last: true }, { messageId: 106, last: true }]);
+
+    // The bot's own messages count too, e.g. a reply to /code in that chat (107). Here the old
+    // message is more than 48 h old, so Telegram won't let the bot delete it: unpin it instead.
+    telegram.failWith((method) =>
+      (method === 'deleteMessage' ? [400, "Bad Request: message can't be deleted for everyone"] : undefined));
+    await bot.send('1', 'Something else');
+    await publish('444444');
+    assert.deepEqual(edited().slice(2), [['-100500', 105, text('444444')]]);
+    assert.deepEqual(posted().at(-1), ['1', text('444444')]);
+    assert.deepEqual(pins('pinChatMessage').at(-1), ['1', 108]);
+    assert.deepEqual(pins('deleteMessage').at(-1), ['1', 106]);
+    assert.deepEqual(pins('unpinChatMessage'), [['1', 106]]);
+
+    // Deleted in the channel: post and pin a new one (109). Unchanged in the chat (108): nothing to do.
+    // Deleting the old one fails (it is gone), which is fine.
+    telegram.failWith((method, params) => {
+      if (method !== 'editMessageText') return undefined;
+      return params.chat_id === '-100500'
+        ? [400, 'Bad Request: message to edit not found']
+        : [400, 'Bad Request: message is not modified: specified new message content and reply markup are exactly the same'];
+    });
+    await publish('555555');
+    assert.deepEqual(posted().slice(-1), [['-100500', text('555555')]]);
+    assert.deepEqual(pins('deleteMessage').at(-1), ['-100500', 105]);
+    assert.deepEqual(pins('pinChatMessage').at(-1), ['-100500', 109]);
+    assert.deepEqual([codeMessages.get('-100500')?.messageId, codeMessages.get('1')?.messageId], [109, 108]);
+
+    // Rate limits and outages do not post duplicates.
+    telegram.failWith((method) => (method === 'editMessageText' ? [429, 'Too Many Requests: retry after 5'] : undefined));
+    const before = posted().length;
+    await publish('666666');
+    assert.equal(posted().length, before);
+    assert.equal(codeMessages.get('-100500')?.messageId, 109);
+  });
+
+  test('a message that arrives while the code is being sent still counts', async () => {
+    const codeMessages = await makeCodeMessages();
+    await codeMessages.observe('1', 51);
+    await codeMessages.set('1', 50);
+    assert.deepEqual(codeMessages.get('1'), { messageId: 50, last: false });
+    await codeMessages.set('1', 52);
+    assert.deepEqual(codeMessages.get('1'), { messageId: 52, last: true });
+  });
+
   test('old queued commands are ignored', async () => {
     const telegram = await fakeTelegram();
     const { service, transport } = await makeService([]);
     const bot = new TelegramBot({
       token: 'TOKEN', service, logger: silentLogger, apiBase: telegram.apiBase, now: () => NOW_MS + 600_000,
-      adminUserId: 2, users: await makeStore([1]), notifyChatIds: [], timeZone: 'UTC',
+      adminUserId: 2, users: await makeStore([1]), notifyChatIds: [], codeMessages: await makeCodeMessages(), timeZone: 'UTC',
     });
     await bot.handleUpdate(message(1, '/code'));
     assert.equal(telegram.calls.length, 0);

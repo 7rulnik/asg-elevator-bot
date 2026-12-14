@@ -36,9 +36,26 @@ Both, in one bot:
 - **Bot** (main use): users send `/code` and get the code with its expiry.
   The admin adds users with invite links and can log the service in to ASG
   from the chat. Strangers are told to ask for an invite.
-- **Push** (optional): every new code is posted to `TELEGRAM_NOTIFY_CHAT_IDS`.
-  That can be a private channel (add the bot as an admin; the id looks like
-  `-100…`), a family group, or user ids. Leave it empty if you only want `/code`.
+- **Push** (optional): new codes go to each chat in `TELEGRAM_NOTIFY_CHAT_IDS`,
+  in a pinned message. While that message is the last one in the chat, a new
+  code edits it. Once anything else is posted after it (a `/code` reply, a
+  message from someone), the next code is posted as a new message: the bot pins
+  it and deletes the old one. A chat can be a private channel (add the bot as an
+  admin; the id looks like `-100…`), a family group, or user ids. Leave it empty
+  if you only want `/code`.
+
+Edits are silent: Telegram notifies people about new messages, not edits or
+pins. Telegram's "pinned a message" notice doesn't count as a message after the
+code. The bot can't read chat history, so it goes by what it sees: its own
+messages, everything in a private chat, and posts in a channel where it is an
+admin. In a group it sees other people's messages only as an admin (or with
+privacy mode off in @BotFather); otherwise it may edit a code message that is
+no longer the last one. To pin in a group or channel the bot needs that admin
+right ("Pin messages" in a group, "Edit messages of others" in a channel);
+without it the code is still posted and edited, just not pinned. Telegram lets
+bots delete a message only within 48 h of sending it, so an older code message
+is unpinned instead. The message ids are kept in
+`/data/telegram-code-messages.json`.
 
 A channel alone can't answer questions or handle a login, which is why the bot
 is the core and the channel is optional.
@@ -120,7 +137,7 @@ Copy `.env.example` to `.env`.
 | `TZ` | `Asia/Tbilisi` | Time zone used in Telegram messages |
 | `TELEGRAM_BOT_TOKEN` / `_FILE` | none (bot off) | |
 | `TELEGRAM_ADMIN_USER_ID` | none | Your numeric Telegram user id; the bot tells you it |
-| `TELEGRAM_NOTIFY_CHAT_IDS` | none | Chats and channels where new codes are pushed |
+| `TELEGRAM_NOTIFY_CHAT_IDS` | none | Chats and channels where new codes are pushed, in a pinned message that is edited while it is the last one |
 
 ## Run
 
